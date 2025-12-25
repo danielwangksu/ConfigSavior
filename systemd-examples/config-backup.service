@@ -1,0 +1,17 @@
+[Unit]
+Description=Linux Configuration Backup Service
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /path/to/backup_config.py backup
+User=root
+StandardOutput=journal
+StandardError=journal
+
+# Optional: Set working directory
+WorkingDirectory=/path/to/backup_config_directory
+
+# Optional: Environment variables
+Environment="PYTHONUNBUFFERED=1"
+

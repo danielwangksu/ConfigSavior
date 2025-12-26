@@ -209,8 +209,8 @@
     "*.pyc",
     "*.pyo"
   ],
-  "use_git": true,
-  "auto_backup": true,
+  "use_git": false,
+  "auto_backup": false,
   "capture_system_info": true,
   "notes": [
     "Add custom paths specific to your system here",

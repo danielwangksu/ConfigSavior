@@ -324,9 +324,58 @@ class PackageManager:
 
 
 class ConfigBackup:
-    def __init__(self, backup_dir: str = None, check_packages: bool = True):
-        self.backup_dir = Path(backup_dir or os.path.expanduser("~/.config_backup"))
-        self.backup_dir.mkdir(parents=True, exist_ok=True)
+    def __init__(self, backup_dir: str = None, check_packages: bool = True, verbose: bool = False):
+        # Handle sudo case: if running as root but backup_dir not specified, use original user's home
+        if backup_dir is None:
+            # Check if we're running as root (sudo)
+            if os.geteuid() == 0:  # Running as root
+                # Try to get the original user from SUDO_USER environment variable
+                original_user = os.environ.get('SUDO_USER')
+                if original_user:
+                    import pwd
+                    try:
+                        user_info = pwd.getpwnam(original_user)
+                        home_dir = user_info.pw_dir
+                        default_backup = Path(home_dir) / ".config_backup"
+                        if verbose:
+                            print(f"Running as root (sudo). Using original user's home: {home_dir}")
+                    except KeyError:
+                        default_backup = Path(os.path.expanduser("~/.config_backup"))
+                else:
+                    # No SUDO_USER, but we're root - warn and use root's home
+                    default_backup = Path("/root/.config_backup")
+                    if verbose:
+                        print("Warning: Running as root. Backup will be stored in /root/.config_backup")
+                        print("  Consider using --backup-dir to specify a different location")
+            else:
+                default_backup = Path(os.path.expanduser("~/.config_backup"))
+            self.backup_dir = Path(backup_dir or default_backup)
+        else:
+            self.backup_dir = Path(backup_dir)
+
+        self.verbose = verbose
+
+        # Create backup directory with error handling
+        try:
+            if not self.backup_dir.exists():
+                if self.verbose:
+                    print(f"Creating backup directory: {self.backup_dir}")
+                self.backup_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                if self.verbose:
+                    print(f"Using existing backup directory: {self.backup_dir}")
+
+            if not self.backup_dir.exists():
+                raise OSError(f"Failed to create backup directory: {self.backup_dir}")
+
+            if self.verbose:
+                print(f"✓ Backup directory ready: {self.backup_dir}")
+        except (OSError, PermissionError) as e:
+            print(f"Error: Cannot create backup directory {self.backup_dir}")
+            print(f"  Reason: {e}")
+            print(f"  Please check permissions or specify a different directory with --backup-dir")
+            raise
+
         self.metadata_file = self.backup_dir / "backup_metadata.json"
         self.config_file = Path(__file__).parent / "backup_config.json"
         self.metadata = self._load_metadata()
@@ -569,8 +618,8 @@ class ConfigBackup:
                 "*.pyc",
                 "*.pyo"
             ],
-            "use_git": True,
-            "auto_backup": True
+            "use_git": False,
+            "auto_backup": False
         }
 
     def _calculate_hash(self, filepath: Path) -> str:
@@ -596,11 +645,16 @@ class ConfigBackup:
                 return True
         return False
 
-    def _get_files_to_backup(self) -> List[Path]:
+    def _get_files_to_backup(self, verbose: bool = False) -> List[Path]:
         """Get list of files that need to be backed up."""
         files_to_backup = []
+        backup_paths = self.backup_config.get("backup_paths", [])
+        total_paths = len(backup_paths)
 
-        for path_str in self.backup_config.get("backup_paths", []):
+        for idx, path_str in enumerate(backup_paths, 1):
+            if verbose and total_paths > 10 and (idx % 10 == 0 or idx == 1 or idx == total_paths):
+                print(f"  Scanning path {idx}/{total_paths}: {path_str}...")
+
             try:
                 path = self._expand_path(path_str)
 
@@ -731,16 +785,23 @@ class ConfigBackup:
                 print(f"Package manager detected: {pm_type}")
             print("Scanning for configuration files...")
 
-        files_to_backup = self._get_files_to_backup()
+        files_to_backup = self._get_files_to_backup(verbose=verbose)
 
         if verbose:
             print(f"Found {len(files_to_backup)} file(s) to check...")
+            print("Step 1: Checking package ownership and file status...")
 
         # Filter files based on package ownership and modification
         files_to_backup_filtered = []
         skipped_reasons = {}
 
-        for filepath in files_to_backup:
+        total_files = len(files_to_backup)
+        for idx, filepath in enumerate(files_to_backup, 1):
+            # Show progress every 50 files or at milestones
+            if verbose and (idx % 50 == 0 or idx == 1 or idx == total_files):
+                percentage = (idx / total_files) * 100
+                print(f"  Checking file {idx}/{total_files} ({percentage:.1f}%): {filepath.name}...")
+
             should_backup, reason = self._should_backup_file(filepath)
 
             if should_backup:
@@ -751,6 +812,9 @@ class ConfigBackup:
                 files_to_backup_filtered.append((filepath, reason))
             else:
                 skipped_reasons[str(filepath)] = reason
+
+        if verbose:
+            print(f"Step 1 complete: {len(files_to_backup_filtered)} files to backup, {len(skipped_reasons)} skipped")
 
         if not files_to_backup_filtered:
             if verbose:
@@ -764,47 +828,75 @@ class ConfigBackup:
             return {"backed_up": 0, "skipped": len(skipped_reasons), "errors": 0}
 
         if verbose:
-            print(f"\nBacking up {len(files_to_backup_filtered)} file(s)...")
+            print(f"\nStep 2: Backing up {len(files_to_backup_filtered)} file(s)...")
 
         backed_up = 0
         skipped = len(skipped_reasons)
         errors = 0
+        total_to_backup = len(files_to_backup_filtered)
 
-        for filepath, reason in files_to_backup_filtered:
+        for idx, (filepath, reason) in enumerate(files_to_backup_filtered, 1):
+            # Show progress every 10 files or at milestones
+            if verbose and (idx % 10 == 0 or idx == 1 or idx == total_to_backup):
+                percentage = (idx / total_to_backup) * 100 if total_to_backup > 0 else 0
+                print(f"  Backing up {idx}/{total_to_backup} ({percentage:.1f}%): {filepath}...")
+
             if dry_run:
-                if verbose:
+                if verbose and idx <= 10:  # Only show first 10 in dry-run to avoid spam
                     print(f"[DRY-RUN] Would backup: {filepath} ({reason})")
                 backed_up += 1
             else:
                 if self.backup_file(filepath):
-                    if verbose:
-                        print(f"✓ Backed up: {filepath} ({reason})")
+                    if verbose and idx <= 10:  # Only show first 10 to avoid spam
+                        print(f"  ✓ Backed up: {filepath}")
                     backed_up += 1
                 else:
+                    if verbose:
+                        print(f"  ✗ Error backing up: {filepath}")
                     errors += 1
+
+        if verbose:
+            print(f"Step 2 complete: {backed_up} files backed up, {errors} errors")
 
         if dry_run:
             print(f"\n[DRY-RUN] Would backup {backed_up} file(s), skip {skipped} file(s)")
             return {"backed_up": backed_up, "skipped": skipped, "errors": 0}
 
         # Save metadata
+        if verbose:
+            print("\nStep 3: Saving backup metadata...")
         self.metadata["backups"].append({
             "timestamp": datetime.now().isoformat(),
             "files_backed_up": backed_up,
             "total_files": len(files_to_backup)
         })
         self._save_metadata()
+        if verbose:
+            print("  ✓ Metadata saved")
 
         # Capture system info if enabled
         if self.backup_config.get("capture_system_info", True):
+            if verbose:
+                print("\nStep 4: Capturing system information...")
             self._capture_system_info()
+            if verbose:
+                print("  ✓ System info captured")
 
         # Initialize git repository if enabled
         if self.backup_config.get("use_git", True):
+            if verbose:
+                print("\nStep 5: Updating git repository...")
             self._init_git_repo()
             self._git_commit()
+            if verbose:
+                print("  ✓ Git repository updated")
 
-        print(f"\nBackup complete: {backed_up} files backed up, {errors} errors")
+        if verbose:
+            print(f"\n{'='*80}")
+            print(f"Backup complete: {backed_up} files backed up, {errors} errors, {skipped} skipped")
+            print(f"{'='*80}")
+        else:
+            print(f"\nBackup complete: {backed_up} files backed up, {errors} errors")
         return {"backed_up": backed_up, "skipped": skipped, "errors": errors}
 
     def _init_git_repo(self):
@@ -1228,19 +1320,28 @@ class ConfigBackup:
             pm_type = self.package_manager.pm_type or "none"
             print(f"Package manager: {pm_type}")
 
-        files_to_backup = self._get_files_to_backup()
+        print("Scanning for configuration files...")
+        files_to_backup = self._get_files_to_backup(verbose=True)
+        print(f"Found {len(files_to_backup)} file(s)")
 
         # Filter by package ownership
+        print("Checking package ownership and file status...")
         files_to_backup_filtered = []
         skipped_count = 0
+        total_files = len(files_to_backup)
 
-        for filepath in files_to_backup:
+        for idx, filepath in enumerate(files_to_backup, 1):
+            if idx % 50 == 0 or idx == 1 or idx == total_files:
+                percentage = (idx / total_files) * 100
+                print(f"  Checking {idx}/{total_files} ({percentage:.1f}%)...")
+
             should_backup, reason = self._should_backup_file(filepath)
             if should_backup:
                 files_to_backup_filtered.append((filepath, reason))
             else:
                 skipped_count += 1
 
+        print("Checking for modified files...")
         modified = [f for f, r in files_to_backup_filtered if self._is_file_modified(f)]
 
         print(f"Total files scanned: {len(files_to_backup)}")
@@ -1256,6 +1357,164 @@ class ConfigBackup:
                 print(f"  - {f} ({reason})")
             if len(modified) > 10:
                 print(f"  ... and {len(modified) - 10} more")
+
+    def auto_detect_configs(self, update_config: bool = False, verbose: bool = True) -> List[str]:
+        """
+        Automatically detect configuration files and directories.
+        Returns list of paths that should be backed up.
+        """
+        if verbose:
+            print("Auto-detecting configuration files...")
+            print("=" * 80)
+
+        detected_paths = set()
+
+        # 1. Scan common config directories
+        if verbose:
+            print("\nStep 1: Scanning common configuration directories...")
+        common_dirs = [
+            "/etc/",
+            os.path.expanduser("~/.config/"),
+            os.path.expanduser("~/.local/share/"),
+            os.path.expanduser("~/"),
+        ]
+
+        config_extensions = {'.conf', '.config', '.cfg', '.ini', '.yaml', '.yml', '.json', '.toml', '.xml'}
+        config_names = {'config', 'rc', 'profile', 'bashrc', 'zshrc', 'vimrc', 'gitconfig'}
+
+        for base_dir in common_dirs:
+            base_path = Path(base_dir)
+            if not base_path.exists():
+                continue
+
+            if verbose:
+                print(f"  Scanning {base_dir}...")
+
+            try:
+                # Limit depth to avoid scanning too deep
+                for root, dirs, files in os.walk(base_path):
+                    # Skip certain directories
+                    dirs[:] = [d for d in dirs if not d.startswith('.') and d not in ['node_modules', '__pycache__', '.git']]
+
+                    # Check depth (max 3 levels deep for /etc, unlimited for home)
+                    depth = root[len(str(base_path)):].count(os.sep)
+                    if base_dir == "/etc/" and depth > 3:
+                        dirs.clear()
+                        continue
+
+                    for file in files:
+                        filepath = Path(root) / file
+                        # Check if it looks like a config file
+                        if (filepath.suffix.lower() in config_extensions or
+                            any(name in file.lower() for name in config_names) or
+                            file.startswith('.')):
+                            # Add parent directory or file itself
+                            if filepath.is_file():
+                                # For /etc, add the directory; for home, add specific files
+                                if str(filepath).startswith('/etc/'):
+                                    # Add directory containing the config
+                                    parent_dir = filepath.parent
+                                    if parent_dir != Path('/etc'):
+                                        detected_paths.add(str(parent_dir))
+                                else:
+                                    # For home directory, add the file or its parent
+                                    detected_paths.add(str(filepath))
+            except (OSError, PermissionError) as e:
+                if verbose:
+                    print(f"    Warning: Cannot scan {base_dir}: {e}")
+
+        if verbose:
+            print(f"  Found {len(detected_paths)} paths from directory scanning")
+
+        # 2. Get conffiles from package manager
+        if self.package_manager and self.package_manager.pm_type:
+            if verbose:
+                print(f"\nStep 2: Finding configurable files from package manager ({self.package_manager.pm_type})...")
+
+            try:
+                if self.package_manager.pm_type == "dpkg":
+                    # Get all conffiles from dpkg
+                    result = subprocess.run(
+                        ["dpkg-query", "-W", "-f=${Conffiles}\n"],
+                        capture_output=True,
+                        text=True,
+                        check=False
+                    )
+                    if result.returncode == 0:
+                        for line in result.stdout.strip().split('\n'):
+                            if line.strip():
+                                parts = line.split()
+                                if parts:
+                                    conf_path = parts[0]
+                                    if conf_path.startswith('/etc/'):
+                                        # Add parent directory
+                                        parent = str(Path(conf_path).parent)
+                                        if parent != '/etc':
+                                            detected_paths.add(parent)
+
+                elif self.package_manager.pm_type == "pacman":
+                    # For pacman, we can't easily get all conffiles, but we can scan /etc
+                    # This is already covered in step 1
+                    pass
+
+                # For other package managers, directory scanning should cover it
+            except Exception as e:
+                if verbose:
+                    print(f"    Warning: Could not query package manager: {e}")
+
+        # 3. Add important system config files
+        if verbose:
+            print("\nStep 3: Adding important system configuration files...")
+        important_files = [
+            "/etc/fstab",
+            "/etc/hosts",
+            "/etc/hostname",
+            "/etc/default/grub",
+            os.path.expanduser("~/.bashrc"),
+            os.path.expanduser("~/.zshrc"),
+            os.path.expanduser("~/.profile"),
+            os.path.expanduser("~/.ssh/config"),
+        ]
+
+        for file_path in important_files:
+            if Path(file_path).exists():
+                detected_paths.add(file_path)
+
+        # Convert to sorted list
+        detected_paths_list = sorted(detected_paths)
+
+        if verbose:
+            print(f"\nAuto-detection complete!")
+            print(f"Found {len(detected_paths_list)} configuration paths")
+            print("\nDetected paths:")
+            for path in detected_paths_list[:20]:  # Show first 20
+                print(f"  - {path}")
+            if len(detected_paths_list) > 20:
+                print(f"  ... and {len(detected_paths_list) - 20} more")
+
+        # Update config file if requested
+        if update_config:
+            if verbose:
+                print(f"\nUpdating backup_config.json...")
+
+            # Merge with existing config (don't overwrite, just add new ones)
+            existing_paths = set(self.backup_config.get("backup_paths", []))
+            new_paths = detected_paths_list
+            all_paths = sorted(existing_paths | set(new_paths))
+
+            self.backup_config["backup_paths"] = all_paths
+
+            # Save updated config
+            try:
+                with open(self.config_file, 'w') as f:
+                    json.dump(self.backup_config, f, indent=2)
+                if verbose:
+                    print(f"✓ Updated backup_config.json with {len(all_paths)} total paths")
+                    print(f"  (Added {len(new_paths) - len(existing_paths & set(new_paths))} new paths)")
+            except Exception as e:
+                print(f"Error updating config file: {e}")
+
+        return detected_paths_list
 
 
 def main():
@@ -1278,12 +1537,14 @@ Examples:
   %(prog)s history                    # Show backup history
   %(prog)s export backup.tar.gz       # Export backup archive
   %(prog)s import backup.tar.gz      # Import backup archive
+  %(prog)s auto-detect                # Auto-detect config files
+  %(prog)s auto-detect --update-config  # Auto-detect and update config file
         """
     )
 
     parser.add_argument("command", choices=[
         "backup", "restore", "list", "status", "verify",
-        "diff", "history", "export", "import"
+        "diff", "history", "export", "import", "auto-detect"
     ], help="Command to execute")
 
     # Common arguments
@@ -1304,11 +1565,17 @@ Examples:
     parser.add_argument("--input", "-i", help="Input file (for import command)")
     parser.add_argument("--merge", action="store_true",
                        help="Merge with existing backup (for import command)")
+    parser.add_argument("--update-config", action="store_true",
+                       help="Update backup_config.json with detected paths (for auto-detect command)")
 
     args = parser.parse_args()
 
+    # Determine if we should be verbose (for status/backup commands)
+    verbose = args.command in ["backup", "status", "auto-detect"]
+
     backup_tool = ConfigBackup(backup_dir=args.backup_dir,
-                              check_packages=not args.no_package_check)
+                              check_packages=not args.no_package_check,
+                              verbose=verbose)
 
     if args.command == "backup":
         backup_tool.backup(force=args.force, dry_run=args.dry_run)
@@ -1336,6 +1603,8 @@ Examples:
             parser.print_help()
             return
         backup_tool.import_backup(args.input, merge=args.merge)
+    elif args.command == "auto-detect":
+        backup_tool.auto_detect_configs(update_config=args.update_config)
 
 
 if __name__ == "__main__":
